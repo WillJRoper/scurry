@@ -1,5 +1,5 @@
-#!/opt/homebrew/bin/python3
-"""scurry: a team of Claude agents that files away a scratch folder (~/Downloads).
+#!/usr/bin/env python3
+"""scurry: a team of Claude agents that files away a scratch folder (e.g. ~/Downloads).
 
 Phases:
   1. pre-pass (this script): exact duplicates by SHA-256, OS/tool junk
@@ -13,6 +13,9 @@ Agents are read-only. Only this script moves files.
 
 A live dashboard (dashboard.html, served on 127.0.0.1) opens in the browser when
 a run starts; a static copy is saved as DATE-report.html when it ends.
+
+Config: config.toml (scratch folder, allowed roots, token) and profile.md
+        (who you are, where things go); see the *.example.* files.
 
 Usage: scurry.py [--dry-run] [--no-gui]
 Logs:  ~/Library/Logs/scurry/
@@ -32,17 +35,26 @@ import shutil
 import subprocess
 import threading
 import time
+import tomllib
 import traceback
 from pathlib import Path
 
 HOME = Path.home()
-DL = HOME / "Downloads"
+HERE = Path(__file__).resolve().parent  # rules.md, roles.md, dashboard.html, config
+
+
+def own(name):
+    """The user's file (gitignored) if present, else the shipped example."""
+    p = HERE / name
+    return p if p.exists() else HERE / name.replace(".", ".example.", 1)
+
+
+CFG = tomllib.loads(own("config.toml").read_text())
+DL = Path(CFG["scratch"]).expanduser()
 CAND = DL / "RemovalCandidates"
-HERE = Path(__file__).resolve().parent  # rules.md, roles.md, dashboard.html
 LOGDIR = HOME / "Library/Logs/scurry"
 TODAY = dt.date.today().isoformat()
-ROOTS = ["Research", "Reviews", "Teaching", "Talks", "Workshops", "Outreach", "Jobs",
-         "Documents", "Miscellaneous", "Pictures", "Movies", "Music"]
+ROOTS = CFG["roots"]  # relative to HOME; the only places files may go
 WORKERS = 4
 PARTIAL = (".crdownload", ".download", ".part", ".tmp")
 JUNK = {".DS_Store", ".localized", "__pycache__", ".ipynb_checkpoints", ".ruff_cache"}
@@ -314,13 +326,17 @@ def plan(paths, R, ctx, decisions):
 
 # --- 3-5. debate ---------------------------------------------------------------------
 
-AREAS = {"research": "~/Research, ~/Reviews, ~/Teaching, ~/Talks, ~/Workshops",
-         "projects": "~/Outreach, ~/Miscellaneous, ~/Jobs",
-         "personal": "~/Documents, ~/Pictures, ~/Movies, ~/Music, and RemovalCandidates"}
+def critic_areas(n=3):
+    """Split the roots, in config order, into n areas with one critic each."""
+    k = -(-len(ROOTS) // n)
+    groups = [ROOTS[i:i + k] for i in range(0, len(ROOTS), k)]
+    areas = {"/".join(g).lower(): ", ".join(f"~/{r}" for r in g) for g in groups}
+    areas[list(areas)[-1]] += ", and RemovalCandidates"
+    return areas
 
 
 def debate(decisions, R, ctx):
-    areas = AREAS if len(decisions) > 100 else {"all": "every destination"}
+    areas = critic_areas() if len(decisions) > 100 else {"all": "every destination"}
 
     def critic(area):
         prompt = (f"{R['rules']}\n\n{R['critic']}\n\nYour area: items proposed for {areas[area]}, "
@@ -429,7 +445,7 @@ def execute(decisions, dry):
             d["evidence"] += f" [identical copy already in {tilde(dst)}]"
             dst, tgt = CAND, CAND / n
         if tgt.exists():
-            tgt = dst / f"{Path(n).stem} (from Downloads {TODAY}){Path(n).suffix}"
+            tgt = dst / f"{Path(n).stem} (from {DL.name} {TODAY}){Path(n).suffix}"
         if tgt.exists():
             log(f"UNDECIDED {n} | name clash at {tilde(tgt)}")
             continue
@@ -459,10 +475,11 @@ def main():
 
     os.environ["PATH"] = "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"
     # Long-lived token from `claude setup-token` (interactive logins expire).
-    tok = subprocess.run(["security", "find-generic-password", "-s", "claude-sort-downloads", "-w"],
-                         capture_output=True, text=True)
-    if tok.returncode == 0:
-        os.environ["CLAUDE_CODE_OAUTH_TOKEN"] = tok.stdout.strip()
+    if CFG.get("keychain_service"):
+        tok = subprocess.run(["security", "find-generic-password", "-s", CFG["keychain_service"],
+                              "-w"], capture_output=True, text=True)
+        if tok.returncode == 0:
+            os.environ["CLAUDE_CODE_OAUTH_TOKEN"] = tok.stdout.strip()
 
     LOGDIR.mkdir(parents=True, exist_ok=True)
     CAND.mkdir(exist_ok=True)
@@ -491,7 +508,8 @@ def main():
 
 
 def run(paths, dry):
-    R = {"rules": (HERE / "rules.md").read_text()}
+    R = {"rules": (HERE / "rules.md").read_text().replace("{scratch}", tilde(DL))
+                  + "\n\n" + own("profile.md").read_text()}
     parts = re.split(r"^## (\S+)\s*$", (HERE / "roles.md").read_text(), flags=re.M)
     R.update({parts[i]: parts[i + 1].strip() for i in range(1, len(parts), 2)})
     ctx = f"## Existing folders\n{folder_map()}"

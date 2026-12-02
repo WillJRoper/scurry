@@ -1,0 +1,13 @@
+# Copy to config.toml (gitignored) and edit.
+
+# The scratch folder to file away. Items modified in the last 24 hours are left alone.
+scratch = "~/Downloads"
+
+# Top-level folders (relative to your home folder) that agents may file into.
+# Moves to anywhere else are refused. Describe what goes where in profile.md.
+roots = ["Documents", "Projects", "Work", "Pictures", "Movies", "Music"]
+
+# Optional: macOS Keychain service holding a long-lived token from `claude setup-token`,
+# so unattended runs survive login expiry. Store it with:
+#   security add-generic-password -a "$USER" -s scurry -w <token>
+keychain_service = "scurry"
