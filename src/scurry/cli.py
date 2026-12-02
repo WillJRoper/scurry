@@ -11,14 +11,17 @@ Phases:
 
 Agents are read-only. Only this script moves files.
 
-A live dashboard (dashboard.html, served on 127.0.0.1) opens in the browser when
-a run starts; a static copy is saved as DATE-report.html when it ends.
+A live dashboard (served on 127.0.0.1) opens in the browser when a run starts;
+a static copy is saved as DATE-report.html when it ends.
 
-Config: config.toml (scratch folder, allowed roots, token) and profile.md
-        (who you are, where things go); see the *.example.* files.
+Config: ~/.config/scurry/ (or $XDG_CONFIG_HOME/scurry/)
+        config.toml  scratch folder, allowed roots, token lookup
+        profile.md   who you are, where things go
+        rules.md, roles.md  optional overrides of the built-in prompts
+        `scurry --init` copies the examples there.
 
-Usage: scurry.py [--dry-run] [--no-gui]
-Logs:  ~/Library/Logs/scurry/
+Usage: scurry [--init] [--dry-run] [--no-gui]
+Logs:  ~/Library/Logs/scurry/ (macOS), $XDG_STATE_HOME/scurry/ (Linux)
        DATE.log, DATE-debate.json, DATE-moves.tsv (undo), DATE-report.html, costs.tsv
 """
 import argparse
@@ -33,31 +36,30 @@ import os
 import re
 import shutil
 import subprocess
+import sys
 import threading
 import time
 import tomllib
 import traceback
+import webbrowser
 from pathlib import Path
 
 HOME = Path.home()
-HERE = Path(__file__).resolve().parent  # rules.md, roles.md, dashboard.html, config
-
-
-def own(name):
-    """The user's file (gitignored) if present, else the shipped example."""
-    p = HERE / name
-    return p if p.exists() else HERE / name.replace(".", ".example.", 1)
-
-
-CFG = tomllib.loads(own("config.toml").read_text())
-DL = Path(CFG["scratch"]).expanduser()
+HERE = Path(__file__).resolve().parent  # dashboard.html, prompts/, examples/
+CONFIG_DIR = Path(os.environ.get("XDG_CONFIG_HOME") or HOME / ".config") / "scurry"
+CONFIG = CONFIG_DIR / "config.toml"
+CFG = tomllib.loads(CONFIG.read_text()) if CONFIG.exists() else {}
+DL = Path(CFG.get("scratch", "~/Downloads")).expanduser()
 CAND = DL / "RemovalCandidates"
-LOGDIR = HOME / "Library/Logs/scurry"
+MACOS = sys.platform == "darwin"
+LOGDIR = (HOME / "Library/Logs/scurry" if MACOS else
+          Path(os.environ.get("XDG_STATE_HOME") or HOME / ".local/state") / "scurry")
 TODAY = dt.date.today().isoformat()
-ROOTS = CFG["roots"]  # relative to HOME; the only places files may go
+ROOTS = CFG.get("roots", [])  # relative to HOME; the only places files may go
 WORKERS = 4
 PARTIAL = (".crdownload", ".download", ".part", ".tmp")
-JUNK = {".DS_Store", ".localized", "__pycache__", ".ipynb_checkpoints", ".ruff_cache"}
+JUNK = {".DS_Store", ".localized", "Thumbs.db", "desktop.ini", "__pycache__",
+        ".ipynb_checkpoints", ".ruff_cache"}
 COPY_RE = re.compile(r" \(\d+\)(\.[^.]*)?$| copy( \d+)?(\.[^.]*)?$")
 KINDS = {
     "text": "out log txt err py c h cpp hpp f90 sh yml yaml json toml ini cfg md rst csv "
@@ -71,11 +73,14 @@ BATCH = {"images": 12, "media": 15}  # others: 20
 
 # Read-only commands, bare and by absolute path (permission rules match literally).
 # No find/xargs/awk: they can run or delete arbitrary things.
-READ_CMDS = ["ls", "file", "mdls", "stat", "du", "cmp", "shasum", "md5", "unzip -l",
+# mdls/textutil are macOS-only, getfattr/md5sum/sha256sum Linux-only; unavailable ones are harmless.
+READ_CMDS = ["ls", "file", "mdls", "getfattr -d", "stat", "du", "cmp", "shasum", "md5", "md5sum",
+             "sha256sum", "unzip -l",
              "unzip -p", "tar -tf", "tar -tzf", "textutil -convert txt -stdout", "head",
              "tail", "sort", "wc", "grep", "cut", "ffprobe"]
 TOOLS = ["Read", "Glob", "Grep"] + [f"Bash({p}{c} *)" for c in READ_CMDS
-                                    for p in ("", "/usr/bin/", "/bin/", "/opt/homebrew/bin/")]
+                                    for p in ("", "/usr/bin/", "/bin/", "/usr/local/bin/",
+                                              "/opt/homebrew/bin/")]
 
 STR = {"type": "string"}
 ACTION = {"enum": ["move", "candidate"]}
@@ -469,17 +474,23 @@ def main():
     global _logfh
     ap = argparse.ArgumentParser(description=__doc__,
                                  formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("--init", action="store_true",
+                    help=f"create example config.toml and profile.md in {CONFIG_DIR}")
     ap.add_argument("--dry-run", action="store_true", help="plan and debate, move nothing")
     ap.add_argument("--no-gui", action="store_true", help="don't open the live dashboard")
     args = ap.parse_args()
+    if args.init:
+        return init()
+    missing = [str(p) for p in (CONFIG, CONFIG_DIR / "profile.md") if not p.exists()]
+    if missing:
+        sys.exit(f"scurry: missing {', '.join(missing)}. Run `scurry --init` and edit them.")
+    if not ROOTS:
+        sys.exit(f"scurry: no roots in {CONFIG}; nowhere to file things.")
 
-    os.environ["PATH"] = "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"
-    # Long-lived token from `claude setup-token` (interactive logins expire).
-    if CFG.get("keychain_service"):
-        tok = subprocess.run(["security", "find-generic-password", "-s", CFG["keychain_service"],
-                              "-w"], capture_output=True, text=True)
-        if tok.returncode == 0:
-            os.environ["CLAUDE_CODE_OAUTH_TOKEN"] = tok.stdout.strip()
+    # Schedulers (launchd, systemd, cron) start with a bare PATH; add where claude usually lives.
+    os.environ["PATH"] = os.pathsep.join([str(HOME / ".local/bin"), "/opt/homebrew/bin",
+                                          "/usr/local/bin", os.environ.get("PATH") or "/usr/bin:/bin"])
+    load_token()
 
     LOGDIR.mkdir(parents=True, exist_ok=True)
     CAND.mkdir(exist_ok=True)
@@ -507,10 +518,47 @@ def main():
         save_report()
 
 
+def prompt_file(name):
+    """A prompt from the config folder if the user overrides it, else the built-in one."""
+    p = CONFIG_DIR / name
+    return (p if p.exists() else HERE / "prompts" / name).read_text()
+
+
+def init():
+    """Copy the example config and profile into the config folder, never overwriting."""
+    CONFIG_DIR.mkdir(parents=True, exist_ok=True)
+    for name in ("config.toml", "profile.md"):
+        dst = CONFIG_DIR / name
+        if dst.exists():
+            print(f"exists, left alone: {dst}")
+        else:
+            shutil.copy(HERE / "examples" / name, dst)
+            print(f"created: {dst}")
+    print("Edit both before your first run, then try `scurry --dry-run`.")
+
+
+def load_token():
+    """Long-lived token from `claude setup-token` (interactive logins expire), read from the
+    macOS Keychain or the Linux Secret Service. An already-set CLAUDE_CODE_OAUTH_TOKEN wins."""
+    svc = CFG.get("keychain_service")
+    if not svc or os.environ.get("CLAUDE_CODE_OAUTH_TOKEN"):
+        return
+    cmd = (["security", "find-generic-password", "-s", svc, "-w"] if MACOS
+           else ["secret-tool", "lookup", "service", svc])
+    try:
+        tok = subprocess.run(cmd, capture_output=True, text=True)
+    except OSError:  # secret-tool not installed
+        return
+    if tok.returncode == 0 and tok.stdout.strip():
+        os.environ["CLAUDE_CODE_OAUTH_TOKEN"] = tok.stdout.strip()
+
+
 def run(paths, dry):
-    R = {"rules": (HERE / "rules.md").read_text().replace("{scratch}", tilde(DL))
-                  + "\n\n" + own("profile.md").read_text()}
-    parts = re.split(r"^## (\S+)\s*$", (HERE / "roles.md").read_text(), flags=re.M)
+    osname = "macOS" if MACOS else "Linux" if sys.platform.startswith("linux") else sys.platform
+    R = {"rules": prompt_file("rules.md").replace("{scratch}", tilde(DL))
+                  .replace("{os}", osname)
+                  + "\n\n" + (CONFIG_DIR / "profile.md").read_text()}
+    parts = re.split(r"^## (\S+)\s*$", prompt_file("roles.md"), flags=re.M)
     R.update({parts[i]: parts[i + 1].strip() for i in range(1, len(parts), 2)})
     ctx = f"## Existing folders\n{folder_map()}"
 
@@ -563,7 +611,7 @@ def start_dashboard():
     threading.Thread(target=srv.serve_forever, daemon=True).start()
     url = f"http://127.0.0.1:{srv.server_port}/"
     log(f"dashboard: {url}")
-    subprocess.run(["open", url], check=False)
+    webbrowser.open(url)
 
 
 def save_report():

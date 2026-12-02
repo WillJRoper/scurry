@@ -1,6 +1,6 @@
 ## About the owner
 
-<!-- Copy to profile.md (gitignored) and describe yourself and your folders.
+<!-- Your profile: ~/.config/scurry/profile.md. Describe yourself and your folders.
      Agents read this before every decision: the more specific, the better. -->
 
 Sam is a software engineer who also freelances as a photographer. Projects

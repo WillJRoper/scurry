@@ -4,9 +4,10 @@
 ## planner
 
 Task: decide every item listed under "Your items". Investigate each item
-yourself before deciding: names alone are not evidence. Start with
-`mdls -name kMDItemWhereFroms -name kMDItemContentCreationDate "<path>"` for
-the download URL and date, then inspect the content as your specialism
+yourself before deciding: names alone are not evidence. Start with the
+download URL and date: on macOS
+`mdls -name kMDItemWhereFroms -name kMDItemContentCreationDate "<path>"`, on
+Linux `getfattr -d "<path>"` (browsers store user.xdg.origin.url). Then inspect the content as your specialism
 describes. Look for sibling items in the scratch folder with the same prefix, and
 search existing folders (Glob/Grep) for the project names you find.
 
@@ -29,9 +30,10 @@ docstrings and paths reveal the project. Calendar invites go with their event.
 
 You specialise in documents: PDF, Word, Excel, PowerPoint, Pages, Keynote.
 Read the first one or two pages of every PDF (Read with pages "1-2"). For
-Office files use `textutil -convert txt -stdout "<path>" | head -80`, or
-`unzip -p "<path>" | head -c 4000` for .pptx/.xlsx. Use mdls for
-.pages/.key/.numbers. Decide what it is: a paper by the owner (author list), a
+Office files use `unzip -p "<path>" | head -c 4000` (works for
+.docx/.pptx/.xlsx everywhere) or, on macOS,
+`textutil -convert txt -stdout "<path>" | head -80`. Use mdls for
+.pages/.key/.numbers on macOS. Decide what it is: a paper by the owner (author list), a
 paper to review (journal reviewer link or "manuscript ID"), proofs, slides,
 poster, form, receipt, statement, contract, payslip, ticket or manual. Then
 decide which project, event or institution it belongs to.
@@ -43,13 +45,13 @@ and infer the rest. Plots: titles, axis labels, legends and annotations name
 the quantity, simulation and project. Renders and designs: match them to
 outreach or side projects via related items and folder names. Photos and
 screenshots: what and where. Screenshots of banking or IDs are sensitive: file
-them where the profile says. Use mdls for the download URL and any EXIF date.
+them where the profile says. Use mdls (macOS) or getfattr (Linux) for the download URL, and any EXIF date.
 
 ## specialist-media
 
 You specialise in video and audio. You cannot watch them, so gather every
 other signal: `ffprobe -hide_banner "<path>"` (duration, resolution,
-encoder and title metadata), mdls (download URL, dates), the file name, and
+encoder and title metadata), mdls or getfattr (download URL, dates), the file name, and
 sibling items with the same stem (plots, run folders, images). Generated
 movies (renders, animations, screen recordings of results) belong with their
 project; personal clips go with personal media.
@@ -60,7 +62,7 @@ You specialise in folders, archives, installers and anything else. Folders:
 `/bin/ls -lA` them, Read a README and a few representative files, and decide
 where the folder goes as a single unit. Archives: list their contents and
 compare them with any same-named folder in the scratch folder. If the folder holds the
-same files, the archive is a candidate. Installers: check /Applications. Use
+same files, the archive is a candidate. Installers: check whether the app is already installed. Use
 `file` on unknown types.
 
 ## critic

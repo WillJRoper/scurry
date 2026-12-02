@@ -1,0 +1,24 @@
+[build-system]
+requires = ["setuptools>=77"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "scurry"
+dynamic = ["version"]
+description = "A team of Claude agents that files away your Downloads (or any scratch folder)"
+readme = "README.md"
+license = "MIT"
+requires-python = ">=3.11"
+dependencies = []
+
+[project.scripts]
+scurry = "scurry.cli:main"
+
+[project.urls]
+Homepage = "https://github.com/WillJRoper/scurry"
+
+[tool.setuptools.dynamic]
+version = { attr = "scurry.__version__" }
+
+[tool.setuptools.package-data]
+scurry = ["dashboard.html", "prompts/*.md", "examples/*"]

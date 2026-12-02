@@ -1,4 +1,4 @@
-# Copy to config.toml (gitignored) and edit.
+# Your scurry config: ~/.config/scurry/config.toml (`scurry --init` creates it).
 
 # The scratch folder to file away. Items modified in the last 24 hours are left alone.
 scratch = "~/Downloads"
@@ -7,7 +7,7 @@ scratch = "~/Downloads"
 # Moves to anywhere else are refused. Describe what goes where in profile.md.
 roots = ["Documents", "Projects", "Work", "Pictures", "Movies", "Music"]
 
-# Optional: macOS Keychain service holding a long-lived token from `claude setup-token`,
-# so unattended runs survive login expiry. Store it with:
-#   security add-generic-password -a "$USER" -s scurry -w <token>
+# Optional: where a long-lived token from `claude setup-token` is stored, so
+# unattended runs survive login expiry: the macOS Keychain service name, or the
+# `service` attribute for Linux `secret-tool`. See docs/scheduling.md#tokens.
 keychain_service = "scurry"
