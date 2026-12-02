@@ -1,0 +1,564 @@
+#!/opt/homebrew/bin/python3
+"""Nightly ~/Downloads sorter driven by Claude agents (launchd, midnight).
+
+Phases:
+  1. pre-pass (this script): exact duplicates by SHA-256, OS/tool junk
+  2. plan: specialist agents per file type investigate items and propose
+  3. critique: adversarial critics challenge the plan
+  4. defence: the specialists answer each objection (concede or rebut)
+  5. judgement: a judge rules on disputes and unifies folder names
+  6. execute (this script): mkdir + move, never overwriting or deleting
+
+Agents are read-only. Only this script moves files.
+
+A live dashboard (dashboard.html, served on 127.0.0.1) opens in the browser when
+a run starts; a static copy is saved as DATE-report.html when it ends.
+
+Usage: sort_downloads.py [--dry-run] [--no-gui]
+Logs:  ~/Library/Logs/sort-downloads/
+       DATE.log, DATE-debate.json, DATE-moves.tsv (undo), DATE-report.html, costs.tsv
+"""
+import argparse
+import atexit
+import concurrent.futures as cf
+import datetime as dt
+import filecmp
+import hashlib
+import http.server
+import json
+import os
+import re
+import shutil
+import subprocess
+import threading
+import time
+import traceback
+from pathlib import Path
+
+HOME = Path.home()
+DL = HOME / "Downloads"
+CAND = DL / "RemovalCandidates"
+HERE = Path(__file__).resolve().parent  # rules.md, roles.md, dashboard.html
+LOGDIR = HOME / "Library/Logs/sort-downloads"
+TODAY = dt.date.today().isoformat()
+ROOTS = ["Research", "Reviews", "Teaching", "Talks", "Workshops", "Outreach", "Jobs",
+         "Documents", "Miscellaneous", "Pictures", "Movies", "Music"]
+WORKERS = 4
+PARTIAL = (".crdownload", ".download", ".part", ".tmp")
+JUNK = {".DS_Store", ".localized", "__pycache__", ".ipynb_checkpoints", ".ruff_cache"}
+COPY_RE = re.compile(r" \(\d+\)(\.[^.]*)?$| copy( \d+)?(\.[^.]*)?$")
+KINDS = {
+    "text": "out log txt err py c h cpp hpp f90 sh yml yaml json toml ini cfg md rst csv "
+            "tsv ics ipynb tex bib html xml sql",
+    "documents": "pdf doc docx xls xlsx ppt pptx pages key numbers rtf odt epub",
+    "images": "png jpg jpeg heic gif webp avif tif tiff bmp svg ai psd eps",
+    "media": "mp4 mov m4v avi mkv webm mp3 m4a wav flac aac ogg",
+}
+EXT_KIND = {e: k for k, exts in KINDS.items() for e in exts.split()}
+BATCH = {"images": 12, "media": 15}  # others: 20
+
+# Read-only commands, bare and by absolute path (permission rules match literally).
+# No find/xargs/awk: they can run or delete arbitrary things.
+READ_CMDS = ["ls", "file", "mdls", "stat", "du", "cmp", "shasum", "md5", "unzip -l",
+             "unzip -p", "tar -tf", "tar -tzf", "textutil -convert txt -stdout", "head",
+             "tail", "sort", "wc", "grep", "cut", "ffprobe"]
+TOOLS = ["Read", "Glob", "Grep"] + [f"Bash({p}{c} *)" for c in READ_CMDS
+                                    for p in ("", "/usr/bin/", "/bin/", "/opt/homebrew/bin/")]
+
+STR = {"type": "string"}
+ACTION = {"enum": ["move", "candidate"]}
+MERGE = {"type": "object", "required": ["from", "to", "reason"],
+         "properties": {"from": STR, "to": STR, "reason": STR}}
+PLAN_SCHEMA = {"type": "object", "required": ["decisions"], "properties": {"decisions": {
+    "type": "array", "items": {"type": "object",
+                               "required": ["item", "action", "dest", "confidence", "evidence"],
+                               "properties": {"item": STR, "action": ACTION, "dest": STR,
+                                              "confidence": {"enum": ["high", "medium", "low"]},
+                                              "evidence": STR}}}}}
+CRITIQUE_SCHEMA = {"type": "object", "required": ["objections", "folder_merges"], "properties": {
+    "objections": {"type": "array", "items": {
+        "type": "object", "required": ["item", "proposed_action", "proposed_dest", "argument"],
+        "properties": {"item": STR, "proposed_action": ACTION, "proposed_dest": STR,
+                       "argument": STR}}},
+    "folder_merges": {"type": "array", "items": MERGE}}}
+DEFENCE_SCHEMA = {"type": "object", "required": ["responses"], "properties": {"responses": {
+    "type": "array", "items": {"type": "object", "required": ["item", "verdict", "argument"],
+                               "properties": {"item": STR, "verdict": {"enum": ["concede", "rebut"]},
+                                              "argument": STR}}}}}
+VERDICT_SCHEMA = {"type": "object", "required": ["changes", "folder_merges"], "properties": {
+    "changes": {"type": "array", "items": {
+        "type": "object", "required": ["item", "action", "dest", "reason"],
+        "properties": {"item": STR, "action": ACTION, "dest": STR, "reason": STR}}},
+    "folder_merges": {"type": "array", "items": MERGE}}}
+
+_lock = threading.Lock()
+_cost = [0.0]
+_logfh = None
+
+# Live run state, served as JSON to the dashboard. Mutate only under _lock.
+PHASES = ["prepass", "plan", "critique", "defence", "judge", "execute", "done"]
+STATE = {"phases": PHASES, "phase": "prepass", "progress": {"done": 0, "total": 0},
+         "started": time.time(), "finished": None, "dry": False, "items": 0, "cost": 0.0,
+         "agents": {}, "agent_history": [], "events": [], "decisions": {}, "objections": {},
+         "defences": {}, "plan": None, "verdict": None, "results": [], "report": None}
+_agent_seq = iter(range(1 << 30))
+
+
+def log(msg):
+    with _lock:
+        print(msg, flush=True)
+        _logfh.write(msg + "\n")
+        _logfh.flush()
+        STATE["events"] = STATE["events"][-400:] + [{"t": time.time(), "msg": msg}]
+
+
+def publish(**kv):
+    """Snapshot values into STATE (deep copy, so later mutation can't race the server)."""
+    snap = json.loads(json.dumps(kv))
+    with _lock:
+        STATE.update(snap)
+
+
+def set_phase(name, total=0):
+    with _lock:
+        STATE["phase"] = name
+        STATE["progress"] = {"done": 0, "total": total}
+
+
+def add_total(n):
+    with _lock:
+        STATE["progress"]["total"] += n
+
+
+def tick():
+    with _lock:
+        STATE["progress"]["done"] += 1
+
+
+def tilde(p):
+    return str(p).replace(str(HOME), "~", 1)
+
+
+def norm_dest(d):
+    d = (d or "").strip().rstrip("/")
+    return tilde(d) if d.startswith(str(HOME)) else d
+
+
+def claude(prompt, schema, budget, tag):
+    """One headless, read-only agent run; returns its structured output or None."""
+    key = f"{tag}#{next(_agent_seq)}"
+    with _lock:
+        STATE["agents"][key] = {"tag": tag, "started": time.time()}
+    out, cost = None, 0.0
+    try:
+        out, cost = _claude(prompt, schema, budget, tag)
+        return out
+    finally:
+        with _lock:
+            a = STATE["agents"].pop(key)
+            _cost[0] += cost
+            STATE["cost"] = round(_cost[0], 2)
+            STATE["agent_history"].append({"tag": tag, "secs": round(time.time() - a["started"]),
+                                           "cost": round(cost, 2), "ok": out is not None})
+            STATE["progress"]["done"] += 1
+
+
+def _claude(prompt, schema, budget, tag):
+    cmd = ["claude", "-p", "--model", "sonnet", "--permission-mode", "dontAsk",
+           "--allowedTools", *TOOLS,
+           "--disallowedTools", "Write", "Edit", "Bash(rm *)", "Bash(mv *)",
+           "--json-schema", json.dumps(schema), "--max-budget-usd", str(budget),
+           "--no-session-persistence", "--output-format", "json"]
+    for attempt in range(3):
+        try:
+            r = subprocess.run(cmd, input=prompt, capture_output=True, text=True, cwd=HOME,
+                               timeout=3600)
+            out = json.loads(r.stdout)
+            break
+        except OSError as e:  # e.g. claude auto-updating mid-run: binary briefly invalid
+            log(f"AGENT RETRY [{tag}]: {e}")
+            time.sleep(60)
+        except (subprocess.TimeoutExpired, json.JSONDecodeError) as e:
+            log(f"AGENT FAILED [{tag}]: {type(e).__name__}")
+            return None, 0.0
+    else:
+        log(f"AGENT FAILED [{tag}]: could not start claude")
+        return None, 0.0
+    for d in out.get("permission_denials") or []:
+        log(f"DENIED [{tag}]: {(d.get('tool_input') or {}).get('command') or d.get('tool_name')}")
+    if out.get("structured_output") is None:
+        log(f"AGENT FAILED [{tag}]: {out.get('subtype')} {str(out.get('result'))[:200]}")
+    return out.get("structured_output"), out.get("total_cost_usd") or 0.0
+
+
+def parallel(fn, jobs):
+    """Run fn over jobs WORKERS at a time, yielding results in order as they complete."""
+    with cf.ThreadPoolExecutor(WORKERS) as ex:
+        yield from ex.map(fn, jobs)
+
+
+# --- 1. pre-pass ---------------------------------------------------------------------
+
+def collect():
+    cutoff = time.time() - 86400
+    out = []
+    for p in sorted(DL.iterdir()):
+        if p == CAND or p.name.startswith("~$") or p.name.endswith(PARTIAL):
+            continue
+        try:
+            if p.lstat().st_mtime < cutoff:
+                out.append(p)
+        except OSError:
+            pass
+    return out
+
+
+def sha256(p):
+    h = hashlib.sha256()
+    with open(p, "rb") as f:
+        for chunk in iter(lambda: f.read(1 << 20), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def kind(p):
+    return "bundles" if p.is_dir() else EXT_KIND.get(p.suffix.lower().lstrip("."), "bundles")
+
+
+def prepass(paths):
+    decided = {}
+
+    def cand(p, why):
+        decided[p.name] = dict(item=p.name, action="candidate", dest="", confidence="high",
+                               evidence=why, by="script", kind=kind(p))
+
+    for p in paths:
+        if p.name in JUNK or (p.is_file() and not p.is_symlink() and p.stat().st_size == 0):
+            cand(p, "OS/tool junk or empty file")
+    groups = {}
+    for p in paths:
+        if p.name not in decided and p.is_file() and not p.is_symlink():
+            try:
+                groups.setdefault(sha256(p), []).append(p)
+            except OSError:  # e.g. com.apple.macl-restricted files
+                pass
+    for g in groups.values():
+        keep = min(g, key=lambda p: (bool(COPY_RE.search(p.name)), len(p.name), p.name))
+        for p in g:
+            if p != keep:
+                cand(p, f"identical content to {keep.name}")
+    return decided
+
+
+def folder_map():
+    skip = {"node_modules", "__pycache__", "build", "dist"}
+
+    def subdirs(d):
+        try:
+            return sorted(e for e in d.iterdir() if e.is_dir() and not e.name.startswith(".")
+                          and e.name not in skip and not e.name.endswith(".egg-info"))
+        except OSError:
+            return []
+
+    out = []
+    for r in ROOTS:
+        if (HOME / r).is_dir():
+            out.append(tilde(HOME / r))
+            for d in subdirs(HOME / r):
+                out += [tilde(d)] + [tilde(e) for e in subdirs(d)]
+    return "\n".join(out)
+
+
+def describe(p):
+    st = p.stat()
+    size = "folder" if p.is_dir() else f"{st.st_size} bytes"
+    return f'"{p}"\t{size}\tmodified {dt.date.fromtimestamp(st.st_mtime)}'
+
+
+def table(decisions):
+    return "\n".join(f"{n}\t{d['action']}\t{d['dest']}\t{d['confidence']}\t{d['by']}\t{d['evidence']}"
+                     for n, d in sorted(decisions.items()))
+
+
+# --- 2. plan -------------------------------------------------------------------------
+
+def plan(paths, R, ctx, decisions):
+    by_kind = {}
+    for p in paths:
+        by_kind.setdefault(kind(p), []).append(p)
+    jobs = [(k, ps[i:i + BATCH.get(k, 20)]) for k, ps in by_kind.items()
+            for i in range(0, len(ps), BATCH.get(k, 20))]
+
+    def run(job):
+        k, ps = job
+        prompt = (f"{R['rules']}\n\n{R['specialist-' + k]}\n\n{R['planner']}\n\n{ctx}\n\n"
+                  f"## Your items (path, size, modified)\n" + "\n".join(map(describe, ps)))
+        return k, ps, (claude(prompt, PLAN_SCHEMA, 3, f"plan:{k}") or {}).get("decisions", [])
+
+    set_phase("plan")
+    for _ in range(2):  # second pass retries items an agent skipped
+        add_total(len(jobs))
+        for k, ps, ds in parallel(run, jobs):
+            names = {p.name for p in ps}
+            for d in ds:
+                n = Path(d["item"]).name
+                if n in names:
+                    decisions[n] = {**d, "item": n, "dest": norm_dest(d["dest"]),
+                                    "kind": k, "by": f"{k} specialist"}
+            publish(decisions=decisions)
+        jobs = [(k, [p for p in ps if p.name not in decisions]) for k, ps in jobs]
+        jobs = [j for j in jobs if j[1]]
+        if not jobs:
+            break
+
+
+# --- 3-5. debate ---------------------------------------------------------------------
+
+AREAS = {"research": "~/Research, ~/Reviews, ~/Teaching, ~/Talks, ~/Workshops",
+         "projects": "~/Outreach, ~/Miscellaneous, ~/Jobs",
+         "personal": "~/Documents, ~/Pictures, ~/Movies, ~/Music, and RemovalCandidates"}
+
+
+def debate(decisions, R, ctx):
+    areas = AREAS if len(decisions) > 100 else {"all": "every destination"}
+
+    def critic(area):
+        prompt = (f"{R['rules']}\n\n{R['critic']}\n\nYour area: items proposed for {areas[area]}, "
+                  f"plus any item anywhere that you think belongs in your area.\n\n{ctx}\n\n"
+                  f"## Proposed plan (item, action, destination, confidence, decided by, evidence)\n"
+                  f"{table(decisions)}")
+        return claude(prompt, CRITIQUE_SCHEMA, 5, f"critic:{area}") or {}
+
+    objections, merges = {}, []
+    set_phase("critique", len(areas))
+    for res in parallel(critic, list(areas)):
+        for o in res.get("objections", []):
+            n = Path(o["item"]).name
+            if n in decisions:
+                objections.setdefault(n, []).append(
+                    {**o, "proposed_dest": norm_dest(o["proposed_dest"])})
+        merges += res.get("folder_merges", [])
+        publish(objections=objections)
+
+    # Each specialist answers the objections to its own decisions.
+    by_kind = {}
+    for n in objections:
+        by_kind.setdefault(decisions[n]["kind"], []).append(n)
+    jobs = [(k, ns[i:i + 25]) for k, ns in by_kind.items() for i in range(0, len(ns), 25)]
+
+    def defend(job):
+        k, ns = job
+        cases = "\n\n".join(
+            f'### "{DL / n}"\nYour decision: {decisions[n]["action"]} -> {decisions[n]["dest"]} '
+            f'({decisions[n]["evidence"]})\n' +
+            "\n".join(f'Objection: {o["proposed_action"]} -> {o["proposed_dest"]}: {o["argument"]}'
+                      for o in objections[n]) for n in ns)
+        prompt = (f"{R['rules']}\n\n{R['specialist-' + k]}\n\n{R['defender']}\n\n{ctx}\n\n"
+                  f"## Objections to answer\n{cases}")
+        return (claude(prompt, DEFENCE_SCHEMA, 3, f"defend:{k}") or {}).get("responses", [])
+
+    defences = {}
+    set_phase("defence", len(jobs))
+    for rs in parallel(defend, jobs):
+        for r in rs:
+            defences[Path(r["item"]).name] = r
+        publish(defences=defences)
+
+    verdict = {"changes": [], "folder_merges": []}
+    set_phase("judge", 1 if (objections or merges) else 0)
+    if objections or merges:
+        cases = "\n\n".join(
+            f"### {n}\nOriginal: {d['action']} -> {d['dest']} ({d['evidence']})\n" +
+            "\n".join(f'Critic: {o["proposed_action"]} -> {o["proposed_dest"]}: {o["argument"]}'
+                      for o in objections[n]) +
+            (f"\nDefender {defences[n]['verdict']}s: {defences[n]['argument']}"
+             if n in defences else "\nDefender: no reply")
+            for n, d in sorted(decisions.items()) if n in objections)
+        proposed = "\n".join(f'{m["from"]} -> {m["to"]}: {m["reason"]}' for m in merges)
+        prompt = (f"{R['rules']}\n\n{R['judge']}\n\n{ctx}\n\n"
+                  f"## Full plan (item, action, destination, confidence, decided by, evidence)\n"
+                  f"{table(decisions)}\n\n## Disputes\n{cases}\n\n"
+                  f"## Folder merges proposed by critics\n{proposed}")
+        verdict = claude(prompt, VERDICT_SCHEMA, 5, "judge") or verdict
+    publish(verdict=verdict)
+    return objections, defences, merges, verdict
+
+
+def apply_verdict(decisions, verdict):
+    for c in verdict.get("changes", []):
+        n = Path(c["item"]).name
+        if n in decisions:
+            d = decisions[n]
+            d["evidence"] += f" [judge, was {d['action']} -> {d['dest']}: {c['reason']}]"
+            d.update(action=c["action"], dest=norm_dest(c["dest"]), by="judge")
+    merges = sorted(verdict.get("folder_merges", []), key=lambda m: -len(norm_dest(m["from"])))
+    for d in decisions.values():
+        for m in merges:
+            f, t = norm_dest(m["from"]), norm_dest(m["to"])
+            if d["dest"] == f or d["dest"].startswith(f + "/"):
+                d["dest"] = t + d["dest"][len(f):]
+                break
+
+
+# --- 6. execute ----------------------------------------------------------------------
+
+def allowed_dir(dest):
+    p = Path(os.path.normpath(os.path.expanduser(dest)))
+    return p if any(p == HOME / r or HOME / r in p.parents for r in ROOTS) else None
+
+
+def execute(decisions, dry):
+    moves = LOGDIR / f"{TODAY}-moves.tsv"
+    set_phase("execute", len(decisions))
+    for n, d in sorted(decisions.items(), key=lambda kv: (kv[1]["action"], kv[1]["dest"], kv[0])):
+        tick()
+        src = DL / n
+        if not src.exists() and not src.is_symlink():
+            continue
+        dst = CAND if d["action"] == "candidate" else allowed_dir(d["dest"])
+        if dst is None:
+            log(f"UNDECIDED {n} | destination outside allowed roots: {d['dest']}")
+            continue
+        tgt = dst / n
+        try:
+            same = tgt.exists() and src.is_file() and tgt.is_file() and filecmp.cmp(src, tgt, shallow=False)
+        except OSError as e:
+            log(f"UNDECIDED {n} | unreadable ({e.strerror}); handle by hand")
+            continue
+        if same:
+            d["evidence"] += f" [identical copy already in {tilde(dst)}]"
+            dst, tgt = CAND, CAND / n
+        if tgt.exists():
+            tgt = dst / f"{Path(n).stem} (from Downloads {TODAY}){Path(n).suffix}"
+        if tgt.exists():
+            log(f"UNDECIDED {n} | name clash at {tilde(tgt)}")
+            continue
+        verb = "CANDIDATE" if dst == CAND else "MOVED"
+        if not dry:
+            try:
+                dst.mkdir(parents=True, exist_ok=True)
+                shutil.move(src, tgt)
+            except OSError as e:
+                log(f"UNDECIDED {n} | move failed ({e.strerror})")
+                continue
+            with open(moves, "a") as f:
+                f.write(f"{src}\t{tgt}\n")
+        log(f"{verb} {n} -> {tilde(tgt.parent)} | {d['confidence']} | {d['by']} | {d['evidence']}")
+        with _lock:
+            STATE["results"].append({"verb": verb, "item": n, "dest": tilde(tgt.parent),
+                                     "confidence": d["confidence"], "by": d["by"]})
+
+
+def main():
+    global _logfh
+    ap = argparse.ArgumentParser(description=__doc__,
+                                 formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("--dry-run", action="store_true", help="plan and debate, move nothing")
+    ap.add_argument("--no-gui", action="store_true", help="don't open the live dashboard")
+    args = ap.parse_args()
+
+    os.environ["PATH"] = "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"
+    # Long-lived token from `claude setup-token` (interactive logins expire).
+    tok = subprocess.run(["security", "find-generic-password", "-s", "claude-sort-downloads", "-w"],
+                         capture_output=True, text=True)
+    if tok.returncode == 0:
+        os.environ["CLAUDE_CODE_OAUTH_TOKEN"] = tok.stdout.strip()
+
+    LOGDIR.mkdir(parents=True, exist_ok=True)
+    CAND.mkdir(exist_ok=True)
+    _logfh = open(LOGDIR / f"{TODAY}.log", "a")
+    paths = collect()
+
+    def record_cost():  # runs even if the pipeline crashes; date, mode, items, est. USD
+        with open(LOGDIR / "costs.tsv", "a") as f:
+            f.write(f"{dt.datetime.now():%F %T}\t{'dry' if args.dry_run else 'real'}\t"
+                    f"{len(paths)}\t{_cost[0]:.2f}\n")
+    atexit.register(record_cost)
+    log(f"=== {dt.datetime.now():%F %T} {'DRY RUN ' if args.dry_run else ''}{len(paths)} items")
+    if not paths:
+        return
+    publish(dry=args.dry_run, items=len(paths))
+    if not args.no_gui:
+        start_dashboard()
+    try:
+        run(paths, args.dry_run)
+    except BaseException:
+        log("RUN FAILED\n" + traceback.format_exc())
+        set_phase("failed")
+        raise
+    finally:
+        save_report()
+
+
+def run(paths, dry):
+    R = {"rules": (HERE / "rules.md").read_text()}
+    parts = re.split(r"^## (\S+)\s*$", (HERE / "roles.md").read_text(), flags=re.M)
+    R.update({parts[i]: parts[i + 1].strip() for i in range(1, len(parts), 2)})
+    ctx = f"## Existing folders\n{folder_map()}"
+
+    decisions = prepass(paths)
+    publish(decisions=decisions)
+    plan([p for p in paths if p.name not in decisions], R, ctx, decisions)
+    for p in paths:
+        if p.name not in decisions:
+            log(f"UNDECIDED {p.name} | no agent returned a decision; retried next run")
+    objections, defences, merges, verdict = debate(decisions, R, ctx)
+    for n in sorted(objections):
+        reply = defences.get(n, {}).get("verdict", "no reply")
+        log(f"DEBATE {n} | {decisions[n]['action']} -> {decisions[n]['dest']} | "
+            f"{len(objections[n])} objection(s), defender: {reply}")
+    before = json.loads(json.dumps(decisions))
+    publish(plan=before)
+    apply_verdict(decisions, verdict)
+    (LOGDIR / f"{TODAY}-debate.json").write_text(json.dumps(
+        {"plan": before, "objections": objections, "defences": defences,
+         "proposed_merges": merges, "verdict": verdict, "final": decisions}, indent=1))
+    publish(decisions=decisions)
+    execute(decisions, dry)
+    set_phase("done")
+    log(f"=== done, ~${_cost[0]:.2f} of usage, {len(objections)} disputed, "
+        f"{len(verdict.get('changes', []))} changed by judge, "
+        f"{len(verdict.get('folder_merges', []))} folder merges")
+
+
+# --- dashboard ------------------------------------------------------------------------
+
+class Dashboard(http.server.BaseHTTPRequestHandler):
+    def do_GET(self):
+        if self.path.startswith("/status"):
+            with _lock:
+                body, ctype = json.dumps(STATE).encode(), "application/json"
+        else:
+            body, ctype = (HERE / "dashboard.html").read_bytes(), "text/html; charset=utf-8"
+        self.send_response(200)
+        self.send_header("Content-Type", ctype)
+        self.send_header("Cache-Control", "no-store")
+        self.end_headers()
+        self.wfile.write(body)
+
+    def log_message(self, *args):
+        pass
+
+
+def start_dashboard():
+    srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Dashboard)
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    url = f"http://127.0.0.1:{srv.server_port}/"
+    log(f"dashboard: {url}")
+    subprocess.run(["open", url], check=False)
+
+
+def save_report():
+    """Freeze the final state into a self-contained HTML copy of the dashboard."""
+    path = LOGDIR / f"{TODAY}-report.html"
+    with _lock:
+        STATE["finished"] = time.time()
+        STATE["report"] = str(path)
+        state = json.dumps(STATE).replace("</", "<\\/")
+    html = (HERE / "dashboard.html").read_text()
+    path.write_text(html.replace("<!--STATE-->", f"<script>window.__STATE__ = {state};</script>"))
+    log(f"report: {path}")
+
+
+if __name__ == "__main__":
+    main()
