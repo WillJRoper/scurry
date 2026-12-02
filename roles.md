@@ -1,4 +1,4 @@
-# Role prompts for sort-downloads. Each "## name" section is one role; the
+# Role prompts for scurry. Each "## name" section is one role; the
 # script combines rules.md + a specialist section + a task section.
 
 ## planner

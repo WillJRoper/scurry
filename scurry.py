@@ -1,5 +1,5 @@
 #!/opt/homebrew/bin/python3
-"""Nightly ~/Downloads sorter driven by Claude agents (launchd, midnight).
+"""scurry: a team of Claude agents that files away a scratch folder (~/Downloads).
 
 Phases:
   1. pre-pass (this script): exact duplicates by SHA-256, OS/tool junk
@@ -14,8 +14,8 @@ Agents are read-only. Only this script moves files.
 A live dashboard (dashboard.html, served on 127.0.0.1) opens in the browser when
 a run starts; a static copy is saved as DATE-report.html when it ends.
 
-Usage: sort_downloads.py [--dry-run] [--no-gui]
-Logs:  ~/Library/Logs/sort-downloads/
+Usage: scurry.py [--dry-run] [--no-gui]
+Logs:  ~/Library/Logs/scurry/
        DATE.log, DATE-debate.json, DATE-moves.tsv (undo), DATE-report.html, costs.tsv
 """
 import argparse
@@ -39,7 +39,7 @@ HOME = Path.home()
 DL = HOME / "Downloads"
 CAND = DL / "RemovalCandidates"
 HERE = Path(__file__).resolve().parent  # rules.md, roles.md, dashboard.html
-LOGDIR = HOME / "Library/Logs/sort-downloads"
+LOGDIR = HOME / "Library/Logs/scurry"
 TODAY = dt.date.today().isoformat()
 ROOTS = ["Research", "Reviews", "Teaching", "Talks", "Workshops", "Outreach", "Jobs",
          "Documents", "Miscellaneous", "Pictures", "Movies", "Music"]
