@@ -1,8 +1,8 @@
 # scurry
 
-A team of Claude agents that files away a scratch folder: your Downloads,
+A scurry (team) of Squirrels (Claude agents) that file away a scratch folder: your Downloads,
 a desktop dump, wherever things pile up. Every item gets a home or is flagged
-for deletion; nothing is left unsorted and nothing is deleted.
+for deletion; nothing is left unsorted, and nothing is deleted.
 
 ## How it works
 
