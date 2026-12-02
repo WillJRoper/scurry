@@ -1,8 +1,9 @@
 # scurry
 
-A scurry (team) of Squirrels (Claude agents) that file away acrons (files) in a scratch folder: your Downloads,
-a desktop dump, wherever things pile up. Every item gets a home or is flagged
-for deletion; nothing is left unsorted, and nothing is deleted.
+A scurry (team) of squirrels (Claude agents) that file away acorns (files) in
+a scratch folder: your Downloads, a desktop dump, wherever things pile up.
+Every item gets a home or is flagged for deletion; nothing is left unsorted,
+and nothing is deleted.
 
 Specialist agents open every file and propose where it goes. Adversarial
 critics challenge the plan, the specialists defend it, and a judge rules.
