@@ -147,6 +147,7 @@ function render() {
   const pr = S.progress, pct = S.phase === "done" ? 100 : pr.total ? 100 * pr.done / pr.total : 0;
   $("bar").style.width = pct + "%";
   $("plabel").textContent = S.phase === "done" ? "All phases complete"
+    : !live && S.phase !== "failed" ? "Lost contact with the run before it finished. The saved report has the final state."
     : pr.total ? `${LABELS[S.phase] || S.phase}: ${pr.done} of ${pr.total} ${S.phase === "execute" ? "items" : "agent runs"}`
     : `${LABELS[S.phase] || S.phase}…`;
 

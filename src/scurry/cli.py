@@ -119,6 +119,7 @@ STATE = {"phases": PHASES, "phase": "prepass", "progress": {"done": 0, "total": 
          "agents": {}, "agent_history": [], "events": [], "decisions": {}, "objections": {},
          "defences": {}, "plan": None, "verdict": None, "results": [], "report": None}
 _agent_seq = iter(range(1 << 30))
+_final_served = threading.Event()  # a dashboard has fetched the finished state
 
 
 def log(msg):
@@ -505,7 +506,7 @@ def main():
     log(f"=== {dt.datetime.now():%F %T} {'DRY RUN ' if args.dry_run else ''}{len(paths)} items")
     if not paths:
         return
-    publish(dry=args.dry_run, items=len(paths))
+    publish(dry=args.dry_run, items=len(paths), report=str(LOGDIR / f"{TODAY}-report.html"))
     if not args.no_gui:
         start_dashboard()
     try:
@@ -516,6 +517,8 @@ def main():
         raise
     finally:
         save_report()
+        if not args.no_gui:  # let an open dashboard see the end before the server dies with us
+            _final_served.wait(10)
 
 
 def prompt_file(name):
@@ -591,9 +594,11 @@ def run(paths, dry):
 
 class Dashboard(http.server.BaseHTTPRequestHandler):
     def do_GET(self):
+        final = False
         if self.path.startswith("/status"):
             with _lock:
                 body, ctype = json.dumps(STATE).encode(), "application/json"
+                final = STATE["phase"] in ("done", "failed")
         else:
             body, ctype = (HERE / "dashboard.html").read_bytes(), "text/html; charset=utf-8"
         self.send_response(200)
@@ -601,6 +606,8 @@ class Dashboard(http.server.BaseHTTPRequestHandler):
         self.send_header("Cache-Control", "no-store")
         self.end_headers()
         self.wfile.write(body)
+        if final:
+            _final_served.set()
 
     def log_message(self, *args):
         pass
