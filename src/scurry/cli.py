@@ -12,7 +12,7 @@ Phases:
 Agents are read-only. Only this script moves files.
 
 A live dashboard (served on 127.0.0.1) opens in the browser when a run starts;
-a static copy is saved as DATE-report.html when it ends.
+a static copy is saved as DATE-HHMM-report.html when it ends.
 
 Config: ~/.config/scurry/ (or $XDG_CONFIG_HOME/scurry/)
         config.toml  scratch folder, allowed roots, token lookup
@@ -22,7 +22,8 @@ Config: ~/.config/scurry/ (or $XDG_CONFIG_HOME/scurry/)
 
 Usage: scurry [--init] [--dry-run] [--no-gui]
 Logs:  ~/Library/Logs/scurry/ (macOS), $XDG_STATE_HOME/scurry/ (Linux)
-       DATE.log, DATE-debate.json, DATE-moves.tsv (undo), DATE-report.html, costs.tsv
+       DATE.log, DATE-moves.tsv (undo), DATE-HHMM-debate.json, DATE-HHMM-report.html,
+       costs.tsv
 """
 import argparse
 import atexit
@@ -55,6 +56,7 @@ MACOS = sys.platform == "darwin"
 LOGDIR = (HOME / "Library/Logs/scurry" if MACOS else
           Path(os.environ.get("XDG_STATE_HOME") or HOME / ".local/state") / "scurry")
 TODAY = dt.date.today().isoformat()
+RUN = f"{dt.datetime.now():%F-%H%M}"  # several runs a day keep separate reports
 ROOTS = CFG.get("roots", [])  # relative to HOME; the only places files may go
 WORKERS = 4
 PARTIAL = (".crdownload", ".download", ".part", ".tmp")
@@ -506,7 +508,7 @@ def main():
     log(f"=== {dt.datetime.now():%F %T} {'DRY RUN ' if args.dry_run else ''}{len(paths)} items")
     if not paths:
         return
-    publish(dry=args.dry_run, items=len(paths), report=str(LOGDIR / f"{TODAY}-report.html"))
+    publish(dry=args.dry_run, items=len(paths), report=str(LOGDIR / f"{RUN}-report.html"))
     if not args.no_gui:
         start_dashboard()
     try:
@@ -579,7 +581,7 @@ def run(paths, dry):
     before = json.loads(json.dumps(decisions))
     publish(plan=before)
     apply_verdict(decisions, verdict)
-    (LOGDIR / f"{TODAY}-debate.json").write_text(json.dumps(
+    (LOGDIR / f"{RUN}-debate.json").write_text(json.dumps(
         {"plan": before, "objections": objections, "defences": defences,
          "proposed_merges": merges, "verdict": verdict, "final": decisions}, indent=1))
     publish(decisions=decisions)
@@ -623,7 +625,7 @@ def start_dashboard():
 
 def save_report():
     """Freeze the final state into a self-contained HTML copy of the dashboard."""
-    path = LOGDIR / f"{TODAY}-report.html"
+    path = LOGDIR / f"{RUN}-report.html"
     with _lock:
         STATE["finished"] = time.time()
         STATE["report"] = str(path)

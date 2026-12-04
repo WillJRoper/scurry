@@ -52,9 +52,9 @@ In `~/Library/Logs/scurry/` (macOS) or `$XDG_STATE_HOME/scurry/`, default
 | File | Contents |
 |---|---|
 | `DATE.log` | every decision, objection, move and failure |
-| `DATE-debate.json` | the plan, objections, defences, proposed merges, verdict and final decisions |
+| `DATE-HHMM-debate.json` | the plan, objections, defences, proposed merges, verdict and final decisions |
 | `DATE-moves.tsv` | `source<TAB>target` for every move |
-| `DATE-report.html` | self-contained copy of the dashboard at the end of the run |
+| `DATE-HHMM-report.html` | self-contained copy of the dashboard at the end of the run |
 | `costs.tsv` | date, dry or real, item count and estimated USD for every run |
 
 Log lines to look for:
